@@ -196,6 +196,7 @@ def test_down_keeps_the_reservation(up_env, monkeypatch):
     mine = ContainerInfo("a1", "running", "Up", {podman.LABEL_CONFIG: str(a), podman.LABEL_KIND: DEV}, [])
     monkeypatch.setattr(podman, "get_container", lambda name: mine)
     monkeypatch.setattr(podman, "remove_container", lambda name: None)
+    monkeypatch.setattr(podman, "remove_state_images", lambda name: None)
     r = CliRunner().invoke(cli.dev_app, ["down", "-c", str(a)])
     assert r.exit_code == 0, r.output
     assert [r.name for r in portreg.read_all()] == ["a1"]  # the config still pins 2222 / 5950

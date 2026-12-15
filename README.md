@@ -121,10 +121,10 @@ mounted directories that do not exist. Problems that do not stop the container f
 mounted path you cannot read, are warnings: `up` then asks before creating the container
 (answer `y` to continue; `--yes` skips the question, e.g. in scripts).
 
-If the container already exists, `up` asks before removing and recreating it: changes made in the
-container outside the mounted directories (packages installed with apt, edits in `~/toolflow`, ...) are
-lost. `--yes` skips this question too. `restart` only stops and starts the container: nothing is lost,
-but config changes are only applied by `up`.
+If the container already exists, `up` only starts it when the config has not changed; when it has,
+`up` shows the changes and asks how to apply them (see
+[Changing the config of an existing container](#changing-the-config-of-an-existing-container)).
+`restart` only stops and starts the container: nothing is lost, but config changes are only applied by `up`.
 
 ### Several containers
 
@@ -194,12 +194,12 @@ All users of the host trust each other here: any of them can reserve ports.
 | `casperbox list` | List toolflow versions (built-in and plugins) with their base OS, Vivado, Scilab and Python versions |
 | `casperbox init [FILE] [--toolflow VER] [--force]` | Create a config file (default `casperbox.toml`) |
 | `casperbox build [--no-cache]` | Build the image |
-| `casperbox up [--yes]` | Start (recreate) the container; builds the image if missing or outdated |
-| `casperbox down` | Stop and remove the container |
+| `casperbox up [--keep \| --fresh] [--yes]` | Start the container; apply config changes to an existing one (`--keep`: keep its contents, `--fresh`: recreate it from the image). Builds the image if missing or outdated |
+| `casperbox down` | Stop and remove the container (and the contents kept by `up --keep`) |
 | `casperbox restart` | Stop and start the container; its data is kept, config changes are not applied |
 | `casperbox commit [IMAGE] [-o FILE]` | Save the container (with the changes made in it) as an image, optionally also to a tar file |
 | `casperbox shell` | Open a login shell as the container user |
-| `casperbox status` | Container status and ports |
+| `casperbox status` | Container status, image and ports |
 | `casperbox logs [-f]` | Container logs |
 | `casperbox config` | Resolved config and podman commands (passwords masked) |
 | `casperbox ps` | List all casperbox containers |
@@ -275,6 +275,43 @@ the interface exists only in the container's network namespace, so reusing the h
 | Change | Action |
 |---|---|
 | Anything | `casperbox up` |
+
+### Changing the config of an existing container
+
+When the container exists, `up` compares the config with the settings the container was created with:
+
+- **Nothing changed:** it starts the container if it is stopped and does nothing else.
+- **Only ports or mounts changed** (`ports.ssh` / `vnc` / `bind_address`, `[[extra_ports]]`, `[[mounts]]`,
+  and for casperbox `vivado.dir` / `mount`, `paths.license_dir` / `work_dir`): it lists the changes
+  (`+ port 9000 -> 8888/tcp`, `- mount ...`) and asks
+  - `k` **keep** (the default): the container is stopped, saved as the image
+    `localhost/<container.name>:state`, and created again from it with the new ports and mounts.
+    Everything in it is kept: packages installed by hand, edits in `~/toolflow`, the SSH host keys, and
+    its MAC address (when `container.mac` is empty; Vivado licenses bound to the MAC keep working).
+    For you it is like a reboot: running programs and SSH/VNC sessions stop. A removed mount leaves
+    its files on the host; a new mount hides what the container had at that path (`up` says so).
+  - `f` **fresh**: the container is created again from the image; changes outside the mounts are lost.
+  - `a` **abort**: nothing is changed.
+- **Anything else changed** (passwords, `tz`, limits, GPUs, `mac`, the image: packages, tools, toolflow
+  version, a new casperbox version, ...): the contents cannot be kept. `up` names what changed and
+  offers fresh or abort (the default). Revert those changes to keep the container, or save what you
+  need first with `casperbox commit`.
+
+If keeping fails (e.g. the new container cannot be created), `up` puts the previous container back
+as it was, says so, and stops with an error: the config changes were not applied. If even that
+fails, the previous container is left as `<container.name>-prev` and `up` prints the podman commands to
+restore it; until then `up` refuses to go on.
+
+`up --keep` and `up --fresh` choose without the menu (they still confirm; add `--yes` to skip that).
+`up --yes` alone recreates the container from the image, as before. Without a terminal, `up` needs
+`--keep --yes` or `--fresh --yes` to change an existing container. `up --fresh` also recreates a
+container whose config has not changed. Each `--keep` adds an image layer; `up` warns when there
+are many (podman stops at about 127), and `--fresh` starts again from the image. `status` shows
+whether the container runs from kept contents; `down` removes them with the container.
+
+Containers created by casperbox 0.5.6 or older do not record their settings, so `up` cannot tell what
+changed: it still offers keep (the default is abort), and keeping applies the whole config except
+changes to the image. After that the settings are recorded.
 
 `casperbox up` rebuilds the image automatically when it is out of date: when the build files
 (Dockerfile, scripts, package lists), the toolflow version, `container.user` or the host UID/GID

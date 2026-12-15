@@ -238,6 +238,62 @@ fi
 podman rmi -f "${snapshot}" >/dev/null || true
 
 # ---------------------------------------------------------------------------
+step "Running ${tool} up with an unchanged config (the container must stay)"
+# ---------------------------------------------------------------------------
+wait_ssh() {
+    for _ in $(seq 60); do
+        ssh_run true 2>/dev/null && break
+        sleep 2
+    done
+}
+container_id() { podman container inspect -f '{{.Id}}' "${name}" 2>/dev/null || echo missing; }
+id_before="$(container_id)"
+"${tool}" up --yes  # --yes only skips the config warnings: an unchanged container is only started
+check "Unchanged config: the container is not recreated" "${id_before}" "$(container_id)"
+
+# ---------------------------------------------------------------------------
+step "Changing a port and adding a mount with ${tool} up --keep (data must be kept)"
+# ---------------------------------------------------------------------------
+new_http_port=$((http_port + 1))
+mkdir data2
+echo "second mount" > data2/two.txt
+sed -i "s|^host = ${http_port}\$|host = ${new_http_port}|" "${config}"
+cat >> "${config}" <<EOF
+
+[[mounts]]
+host = "./data2"
+container = "~/data2"
+EOF
+"${tool}" up --keep --yes
+wait_ssh
+check "Container runs from the kept contents" "localhost/${name}:state" \
+    "$(podman container inspect -f '{{.ImageName}}' "${name}" 2>&1 || true)"
+check "File outside the mounts kept by up --keep" kept "$(ssh_run 'cat restart-marker' 2>&1 || true)"
+check "New mount after up --keep" "second mount" "$(ssh_run 'cat data2/two.txt' 2>&1 || true)"
+check "MAC address kept by up --keep" "${mac}" "$(ssh_run cat /sys/class/net/eth0/address 2>&1 || true)"
+check "No leftover ${name}-prev container" no \
+    "$(podman container exists "${name}-prev" && echo yes || echo no)"
+check "VNC server answers after up --keep" RFB "$(vnc_banner)"
+podman exec -d -u casper -w /home/casper/data2 "${name}" bash -lc 'exec python3 -m http.server 8888' >/dev/null
+body=""
+for _ in $(seq 15); do
+    body="$(curl -fsS "http://127.0.0.1:${new_http_port}/two.txt" 2>/dev/null || true)"
+    [[ -n "${body}" ]] && break
+    sleep 1
+done
+check "Changed extra port ${new_http_port} -> 8888 after up --keep" "second mount" "${body}"
+
+# ---------------------------------------------------------------------------
+step "Recreating the container from the image with ${tool} up --fresh"
+# ---------------------------------------------------------------------------
+"${tool}" up --fresh --yes
+wait_ssh
+check "up --fresh starts again from the image" gone \
+    "$(ssh_run 'cat restart-marker 2>/dev/null || echo gone' 2>&1 || true)"
+check "up --fresh removes the kept contents" no \
+    "$(podman image exists "localhost/${name}:state" && echo yes || echo no)"
+
+# ---------------------------------------------------------------------------
 step "Status and ps"
 # ---------------------------------------------------------------------------
 "${tool}" status

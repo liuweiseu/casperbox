@@ -9,6 +9,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated
@@ -297,29 +298,129 @@ def make_app(kind: str) -> typer.Typer:
         paths += [m.container for m in cfg.mounts]
         return [f"~{p[len(cfg.home):]}" if p.startswith(f"{cfg.home}/") else p for p in paths]
 
-    def confirm_recreate(cfg: Config, own: podman.ContainerInfo, yes: bool) -> None:
-        """Ask before removing an existing container: what is not in a mount is lost."""
-        if yes:
-            return
+    def fresh_warning(cfg: Config, own: podman.ContainerInfo) -> str:
         kept = kept_paths(cfg)
-        warn(
-            f"Container {cfg.name} already exists ({own.state}). It will be removed and created again "
-            f"from {cfg.path.name}:\n"
+        return (
+            f"Container {cfg.name} ({own.state}) will be removed and created again from the image of "
+            f"{cfg.path.name}:\n"
             "  - changes made in the container outside the mounted directories are lost\n"
             "    (e.g. packages installed with apt, edits in ~/toolflow or other files in the home directory)\n"
             "  - programs running in it and SSH/VNC sessions are stopped\n"
-            + (f"  Kept: files in the mounted directories ({', '.join(kept)})\n" if kept
-               else "  No directories are mounted, so nothing in the container is kept\n")
-            + f"  To only restart it and keep its data, run `{tool} restart` instead."
+            + (f"  Kept: files in the mounted directories ({', '.join(kept)})" if kept
+               else "  No directories are mounted, so nothing in the container is kept")
         )
+
+    def confirm_fresh(cfg: Config, own: podman.ContainerInfo, yes: bool) -> None:
+        """Ask before removing an existing container and creating it from the image (`up --fresh`)."""
+        if yes:
+            return
+        warn(fresh_warning(cfg, own))
         if not stdin_is_tty():
             raise CasperError(
                 f"Container {cfg.name} already exists; not recreating it without confirmation "
                 "(stdin is not a terminal). Pass --yes to recreate it."
             )
         if not typer.confirm(f"Remove and recreate container {cfg.name}?", default=False):
-            info("Aborted, nothing was changed")
-            raise typer.Exit(1)
+            abort()
+
+    def abort() -> None:
+        info("Aborted, nothing was changed")
+        raise typer.Exit(1)
+
+    def ask(question: str, options: list[tuple[str, str, str]], default: str) -> str:
+        """A one-letter menu: options are (key, name, description)."""
+        for key, name, desc in options:
+            typer.echo(f"  [{key}] {name:<6} - {desc}", err=True)
+        keys = [key for key, _, _ in options]
+        while True:
+            answer = typer.prompt(f"{question} ({'/'.join(keys)})", default=default, err=True).strip().lower()
+            if answer in keys:
+                return answer
+            typer.echo(f"Please answer one of: {', '.join(keys)}", err=True)
+
+    def preview(cfg: Config, own: podman.ContainerInfo) -> Config:
+        """cfg with the ports `up` would pick for ports set to 0 (nothing is reserved or saved yet)."""
+        picked = podman.pick_auto_ports(cfg, own, portreg.taken_by_others(cfg))
+        return replace(cfg, **{f"{key}_port": port for key, port in picked.items()})
+
+    def not_keepable(cfg: Config, diff: podman.SpecDiff) -> str:
+        return (
+            "Keeping the container's contents only works when nothing but ports and mounts changed; "
+            f"these changed too: {'; '.join(diff.other_names)}.\n"
+            f"Revert them to keep the container, or recreate it (save what you need first with `{tool} commit`)."
+        )
+
+    def keep_warnings(cfg: Config, own: podman.ContainerInfo, diff: podman.SpecDiff) -> None:
+        """What `up --keep` cannot keep, said before the user decides."""
+        if own.state == "running":
+            for path in diff.new_mounts:
+                if podman.path_has_content(cfg.name, path):
+                    warn(f"The new mount hides what the container has at {path} (it comes back when the mount "
+                         "is removed); copy it out first if you need it there")
+        elif not cfg.mac and not cfg.host_network:
+            warn(f"Container {cfg.name} is {own.state}, so its MAC address cannot be read: the new container "
+                 "gets a new random one. Set container.mac to keep a fixed MAC (e.g. for a license bound to it).")
+
+    def choose_action(cfg: Config, own: podman.ContainerInfo, yes: bool, keep: bool, fresh: bool) -> str:
+        """What `up` does with an existing container: "start" (config unchanged), "keep" or "fresh"."""
+        diff = podman.spec_diff(podman.container_spec_of(own), podman.container_spec(preview(cfg, own)))
+        if fresh:
+            confirm_fresh(cfg, own, yes)
+            return "fresh"
+        if not diff.changed:
+            return "start"
+
+        if diff.known:
+            typer.echo(f"Container {cfg.name} already exists ({own.state}). Changes in {cfg.path.name}:", err=True)
+            for line in [*diff.keep, *diff.other]:
+                typer.echo(f"  {line}", err=True)
+        else:
+            warn(f"Container {cfg.name} ({own.state}) was created by an older casperbox that did not record its "
+                 "settings, so `up` cannot tell what changed in the config. Keeping its contents applies the "
+                 "ports, mounts and other container settings of the config, but not changes to the image "
+                 "(packages, tools, toolflow version, user).")
+
+        if keep:
+            if not diff.keepable:
+                raise CasperError(not_keepable(cfg, diff) + f"\nTo recreate it: {tool} up --fresh")
+            keep_warnings(cfg, own, diff)
+            if yes:
+                return "keep"
+            if not stdin_is_tty():
+                raise CasperError(f"Container {cfg.name} already exists; not changing it without confirmation "
+                                  "(stdin is not a terminal). Pass --keep --yes to keep its contents.")
+            info(f"Container {cfg.name} will be stopped, saved as image {podman.state_image(cfg.name)} and created "
+                 "again with the changes above: its contents are kept, but running programs and SSH/VNC "
+                 "sessions stop (like a reboot).")
+            if not typer.confirm("Keep its contents and apply the changes?", default=True):
+                abort()
+            return "keep"
+
+        if yes:  # as before --keep existed: recreate from the image
+            info(f"Recreating container {cfg.name} from the image (--yes)"
+                 + ("; pass --keep to keep its contents instead" if diff.keepable else ""))
+            return "fresh"
+        if not stdin_is_tty():
+            how = "--keep --yes or --fresh --yes" if diff.keepable else "--fresh --yes"
+            raise CasperError(f"Container {cfg.name} already exists; not changing it without confirmation "
+                              f"(stdin is not a terminal). Pass {how}.")
+        fresh_option = ("f", "fresh", ("remove the container and create it again from the image; "
+                                       "changes outside the mounted directories are lost"))
+        abort_option = ("a", "abort", "change nothing")
+        if diff.keepable:
+            keep_warnings(cfg, own, diff)
+            answer = ask("How should the changes be applied?" if diff.known else "How should the config be applied?", [
+                ("k", "keep", "keep the container's contents, only apply "
+                              + ("the changes above" if diff.known else "the config") + " (like a reboot)"),
+                fresh_option, abort_option,
+            ], default="k" if diff.known else "a")
+        else:
+            warn(not_keepable(cfg, diff))
+            warn(fresh_warning(cfg, own))
+            answer = ask("Recreate the container?", [fresh_option, abort_option], default="a")
+        if answer == "a":
+            abort()
+        return {"k": "keep", "f": "fresh"}[answer]
 
     def reserve_ports(cfg: Config, own: podman.ContainerInfo | None) -> dict[str, int]:
         """Pick the ports set to 0 and reserve all host ports in the shared registry, under its lock,
@@ -378,10 +479,13 @@ def make_app(kind: str) -> typer.Typer:
             + "\n\n(a host port, or 0 to let up pick a free one and write it back)"
         )
 
-    def do_up(cfg: Config, yes: bool) -> None:
+    def do_up(cfg: Config, yes: bool, keep: bool = False, fresh: bool = False) -> None:
+        if keep and fresh:
+            raise CasperError("--keep and --fresh cannot be used together")
         own = podman.get_container(cfg.name)
         if own:
             podman.check_owner(cfg, own)
+        podman.check_no_prev(cfg)
         require_ports(cfg, own)
         podman.resolve_host_settings(cfg)  # interface name -> IP, RDMA device nodes (casperbox-base)
         if cfg.bind_name:
@@ -390,31 +494,81 @@ def make_app(kind: str) -> typer.Typer:
         podman.check_limits(cfg)
         podman.check_gpus(cfg)
         if own:
-            confirm_recreate(cfg, own, yes)  # before a possibly long image build
+            action = choose_action(cfg, own, yes, keep, fresh)  # before a possibly long image build
+        else:
+            if keep:
+                info(f"Container {cfg.name} does not exist; creating it")
+            action = "create"
+        # the old container's MAC, read while it still runs (pasta gives a new container a random one)
+        keep_mac = action == "keep" and own.state == "running" and not cfg.mac and not cfg.host_network
+        mac = podman.container_mac(cfg.name) if keep_mac else ""
         auto_ports = reserve_ports(cfg, own)
         if auto_ports:
             save_ports(cfg.path, auto_ports)
             info("Picked free host port(s) " + ", ".join(f"{k} {p}" for k, p in auto_ports.items())
                  + f"; saved in {cfg.path.name}")
 
-        state = podman.image_state(cfg)
-        if state == "missing":
-            info(f"Image {cfg.image} not found, building it")
-            do_build(cfg)
-        elif state == "outdated":
-            info(f"Image {cfg.image} is out of date (build files or settings changed), rebuilding it")
-            do_build(cfg)
-        podman.check_image_matches(cfg)
+        if action == "start":
+            start_unchanged(cfg, own)
+            return
+
+        if action != "keep":  # keep runs from the saved contents, not from the image
+            state = podman.image_state(cfg)
+            if state == "missing":
+                info(f"Image {cfg.image} not found, building it")
+                do_build(cfg)
+            elif state == "outdated":
+                info(f"Image {cfg.image} is out of date (build files or settings changed), rebuilding it")
+                do_build(cfg)
+            podman.check_image_matches(cfg)
 
         if cfg.work_dir and not cfg.work_dir.exists():
             info(f"Creating work directory {cfg.work_dir}")
             cfg.work_dir.mkdir(parents=True)
 
         recheck_ports(cfg, own, auto_ports)
+        if action == "keep":
+            do_keep(cfg, own, mac, auto_ports)
+            return
         if own:
-            info(f"Recreating container {cfg.name}")
+            info(f"Recreating container {cfg.name} from the image")
             podman.remove_container(cfg.name)
+            podman.remove_state_images(cfg.name)
         podman.run(podman.run_args(cfg), env=podman.container_env(cfg))
+        print_access(cfg, "is up")
+
+    def start_unchanged(cfg: Config, own: podman.ContainerInfo) -> None:
+        """`up` of a container whose config has not changed: only make sure it runs."""
+        if own.state == "running":
+            info(f"Container {cfg.name} is already up and its config has not changed; nothing to do "
+                 f"(`{tool} up --fresh` recreates it from the image)")
+        elif own.state == "paused":
+            info(f"Container {cfg.name} is paused and its config has not changed; unpausing it")
+            podman.run(["podman", "unpause", cfg.name])
+        else:
+            info(f"Container {cfg.name} is {own.state} and its config has not changed; starting it")
+            podman.run(["podman", "start", cfg.name])
+        print_access(cfg, "is up")
+
+    def do_keep(cfg: Config, own: podman.ContainerInfo, mac: str, auto_ports: dict[str, int]) -> None:
+        info(f"Recreating container {cfg.name} with its contents kept")
+        try:
+            podman.recreate_keeping(cfg, own, mac)
+        except podman.KeepFailed as e:
+            if e.rolled_back and auto_ports:
+                raise podman.KeepFailed(
+                    f"{e}\nNote: the port(s) picked for this attempt ("
+                    + ", ".join(f"ports.{k} = {p}" for k, p in auto_ports.items())
+                    + f") are already saved in {cfg.path.name}; the container still uses its previous ports.",
+                    rolled_back=True,
+                ) from e
+            raise
+        state = podman.state_image(cfg.name)
+        layers = podman.image_layers(state)
+        if layers > podman.STATE_LAYER_WARN:
+            warn(f"Image {state} has {layers} layers (each `up --keep` adds one; podman stops at about 127). "
+                 f"Recreate the container from the image soon (`{tool} up --fresh`).")
+        info(f"Container {cfg.name} recreated with its contents kept (ports and mounts updated)")
         print_access(cfg, "is up")
 
     def print_access(cfg: Config, what: str) -> None:
@@ -440,11 +594,17 @@ def make_app(kind: str) -> typer.Typer:
         config: Path | None = config_opt,
         yes: Annotated[bool, typer.Option(
             "--yes", "-y", help="Do not ask for confirmation (warnings, recreating an existing container)")] = False,
+        keep: Annotated[bool, typer.Option(
+            "--keep", "-k", help="Existing container: keep its contents, only apply changed ports and mounts")] = False,
+        fresh: Annotated[bool, typer.Option(
+            "--fresh", help="Existing container: create it again from the image, also when the config has not "
+                            "changed (its contents outside the mounted directories are lost)")] = False,
     ) -> None:
-        """Start the container (builds the image if missing or outdated; asks before recreating an existing one)."""
+        """Start the container; apply config changes to an existing one (asks how: keep its contents or
+        recreate it from the image). Builds the image if missing or outdated."""
         cfg = prepare(ctx, config)
         confirm_warnings(cfg, yes)
-        do_up(cfg, yes)
+        do_up(cfg, yes, keep, fresh)
 
     @app.command()
     def down(ctx: typer.Context, config: Path | None = config_opt) -> None:
@@ -458,6 +618,7 @@ def make_app(kind: str) -> typer.Typer:
             return
         podman.check_owner(cfg, own)
         podman.remove_container(cfg.name)
+        podman.remove_state_images(cfg.name)  # the contents saved by `up --keep`
         info(f"Container {cfg.name} removed")
 
     @app.command()
@@ -500,6 +661,11 @@ def make_app(kind: str) -> typer.Typer:
             typer.echo(f"{cfg.name}: not created")
             return
         typer.echo(f"{own.name}: {own.status}")
+        image = podman.container_image(own.name)
+        if image == podman.state_image(own.name):
+            layers = podman.image_layers(image)
+            image += f" (contents kept by `{tool} up --keep`, {layers} layer(s); `{tool} up --fresh` starts again from {cfg.image})"
+        typer.echo(f"  Image : {image or 'unknown'}")
         limits = podman.container_limits(own.name)
         typer.echo("  Limits: " + (", ".join(f"{k} {v}" for k, v in limits.items()) or "none"))
         if kind == DEV:

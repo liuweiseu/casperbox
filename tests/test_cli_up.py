@@ -19,13 +19,15 @@ def fake_podman(tmp_path: Path, monkeypatch):
         "t1", "running", "Up", {podman.LABEL_CONFIG: str(cfg.resolve()), podman.LABEL_KIND: "dev"}, []
     )
     monkeypatch.setattr(podman, "check_dependencies", lambda: None)
-    monkeypatch.setattr(podman, "get_container", lambda name: existing if "removed" not in calls else None)
+    monkeypatch.setattr(podman, "get_container",
+                        lambda name: existing if name == "t1" and "removed" not in calls else None)
     monkeypatch.setattr(podman, "list_containers", lambda name=None: [existing] if "removed" not in calls else [])
     monkeypatch.setattr(podman, "check_ports_free", lambda cfg, own, taken=None: None)
     monkeypatch.setattr(podman, "port_problems", lambda cfg, own, taken=None: [])
     monkeypatch.setattr(podman, "image_state", lambda cfg: "current")
     monkeypatch.setattr(podman, "check_image_matches", lambda cfg: None)
     monkeypatch.setattr(podman, "remove_container", lambda name: calls.append("removed"))
+    monkeypatch.setattr(podman, "remove_state_images", lambda name: None)
     monkeypatch.setattr(
         podman, "run", lambda cmd, **k: calls.append("restarted" if cmd[:2] == ["podman", "restart"] else "created")
     )
@@ -38,20 +40,26 @@ def invoke(*args, tty: bool, answer: str = "", monkeypatch=None):
     return CliRunner().invoke(cli.dev_app, list(args), input=answer)
 
 
+# The container records no settings (created by an older casperbox): `up` cannot tell what changed,
+# so it asks (keep / fresh / abort, abort by default)
+
 def test_existing_container_not_recreated_without_confirmation(fake_podman, monkeypatch):
     command = "up"
-    r = invoke(command, tty=True, answer="n\n", monkeypatch=monkeypatch)
+    r = invoke(command, tty=True, answer="\n", monkeypatch=monkeypatch)  # the default: abort
     assert r.exit_code == 1
     assert "Aborted, nothing was changed" in r.output and fake_podman == []
-    assert "already exists (running)" in r.output and "are lost" in r.output
+    assert "(running) was created by an older casperbox" in r.output and "[a] abort" in r.output
+
+    r = invoke(command, tty=True, answer="x\na\n", monkeypatch=monkeypatch)
+    assert "Please answer one of: k, f, a" in r.output and r.exit_code == 1 and fake_podman == []
 
     r = invoke(command, tty=False, monkeypatch=monkeypatch)
-    assert isinstance(r.exception, CasperError) and "--yes" in str(r.exception)
+    assert isinstance(r.exception, CasperError) and "--keep --yes or --fresh --yes" in str(r.exception)
     assert fake_podman == []
 
 
 def test_existing_container_recreated_when_confirmed(fake_podman, monkeypatch):
-    r = invoke("up", tty=True, answer="y\n", monkeypatch=monkeypatch)
+    r = invoke("up", tty=True, answer="f\n", monkeypatch=monkeypatch)
     assert r.exit_code == 0, r.output
     assert fake_podman == ["removed", "created"]
 

@@ -133,7 +133,7 @@ def test_up_refuses_a_config_without_ports(up_env, monkeypatch):
     cfg.write_text(f'os = "{DEV_DEFAULT_OS}"\n[container]\nname = "t1"\n')
     own = ContainerInfo("t1", "running", "Up", {podman.LABEL_CONFIG: str(cfg.resolve()), podman.LABEL_KIND: DEV},
                         [PortMap(2322, 22, "tcp"), PortMap(5902, 5901, "tcp")])
-    monkeypatch.setattr(podman, "get_container", lambda name: own)
+    monkeypatch.setattr(podman, "get_container", lambda name: own if name == "t1" else None)
     r = CliRunner().invoke(cli.dev_app, ["up", "--yes"])
     assert r.exit_code == 1 and runs == []
     msg = str(r.exception)

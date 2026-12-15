@@ -45,6 +45,11 @@ LABEL_SOURCE = "casperbox.toolflow-source"  # toolflow images: built-in or the p
 # Host-network containers publish no ports, so their SSH / VNC host ports are kept in a label:
 # "2222:22/tcp,5901:5901/tcp" (host:container/protocol, as for published ports)
 LABEL_HOST_PORTS = "casperbox.host-ports"
+# The settings a container was created with (JSON, see container_spec): `up` compares them with the
+# config to tell what changed, and whether the container's contents can be kept (`up --keep`)
+LABEL_SPEC = "casperbox.spec"
+SPEC_VERSION = 1
+STATE_LAYER_WARN = 100  # each `up --keep` adds an image layer; podman stops at about 127
 
 GPU_NOFILE = 65535  # open-file limit of containers with GPUs
 SYS_INFINIBAND = Path("/sys/class/infiniband")
@@ -699,13 +704,14 @@ def _port_free(addr: str, port: int, proto: str) -> bool:
     return True
 
 
-def pasta_network(cfg: Config) -> str:
+def pasta_network(cfg: Config, mac: str = "") -> str:
+    """mac: the MAC to use when container.mac is empty (`up --keep` passes the old container's)."""
     if cfg.host_network:
         return "host"
     # Name the container interface eth0 (pasta reuses the host interface name by default)
     net = "pasta:-I,eth0"
-    if cfg.mac:
-        net += f",--ns-mac-addr,{cfg.mac}"
+    if cfg.mac or mac:
+        net += f",--ns-mac-addr,{cfg.mac or mac}"
     return net
 
 
@@ -727,7 +733,21 @@ def container_env(cfg: Config) -> dict[str, str]:
     return env
 
 
-def run_args(cfg: Config) -> list[str]:
+def volume_args(cfg: Config) -> list[str]:
+    """-v values (host:container:mode) of every mounted directory."""
+    volumes = []
+    if cfg.kind == RELEASE:
+        volumes += [
+            f"{cfg.vivado_dir}:{cfg.vivado_dir}:{cfg.vivado_mount}",
+            f"{cfg.license_dir}:{cfg.home}/.Xilinx:rw",
+            f"{cfg.work_dir}:{cfg.home}/work:rw",
+        ]
+    return volumes + [f"{m.host}:{m.container}:{m.mode}" for m in cfg.mounts]
+
+
+def run_args(cfg: Config, image: str = "", mac: str = "") -> list[str]:
+    """`podman run` of the container; image: instead of cfg.image (`up --keep`: the saved contents),
+    mac: the MAC when container.mac is empty (`up --keep`: the old container's)."""
     cmd = [
         "podman", "run", "-d",
         "--name", cfg.name,
@@ -736,7 +756,8 @@ def run_args(cfg: Config) -> list[str]:
         "--label", f"{LABEL_CONFIG}={cfg.path}",
         "--label", f"{LABEL_KIND}={cfg.kind}",
         *(["--label", f"{LABEL_TOOLFLOW}={cfg.version}"] if cfg.kind == RELEASE else ["--label", f"{LABEL_OS}={cfg.os}"]),
-        "--network", pasta_network(cfg),
+        "--label", f"{LABEL_SPEC}={json.dumps(container_spec(cfg), separators=(',', ':'))}",
+        "--network", pasta_network(cfg, mac),
         # Map the host UID/GID into the container so mounted directories are writable
         "--userns", "keep-id",
         # The entrypoint needs root to set passwords and start sshd
@@ -755,21 +776,13 @@ def run_args(cfg: Config) -> list[str]:
         ]
     for k in container_env(cfg):
         cmd += ["-e", k]
-    volumes = []
-    if cfg.kind == RELEASE:
-        volumes += [
-            f"{cfg.vivado_dir}:{cfg.vivado_dir}:{cfg.vivado_mount}",
-            f"{cfg.license_dir}:{cfg.home}/.Xilinx",
-            f"{cfg.work_dir}:{cfg.home}/work",
-        ]
-    volumes += [f"{m.host}:{m.container}:{m.mode}" for m in cfg.mounts]
-    for v in volumes:
+    for v in volume_args(cfg):
         cmd += ["-v", v]
     if not cfg.host_network:
         addr = f"[{cfg.bind_address}]" if ":" in cfg.bind_address else cfg.bind_address
         for p in cfg.all_ports:
             cmd += ["-p", f"{addr}:{p.host}:{p.container}/{p.protocol}"]
-    cmd.append(cfg.image)
+    cmd.append(image or cfg.image)
     return cmd
 
 
@@ -785,7 +798,286 @@ def commit_args(container: str, image: str) -> list[str]:
     `podman run` must not show up in `casperbox ps` as managed containers.
     """
     cmd = ["podman", "commit"]
-    for label in (LABEL_BUILD_HASH, LABEL_MANAGED, LABEL_CONFIG, LABEL_KIND, LABEL_HOST_PORTS):
+    for label in (LABEL_BUILD_HASH, LABEL_MANAGED, LABEL_CONFIG, LABEL_KIND, LABEL_HOST_PORTS, LABEL_SPEC):
         cmd += ["--change", f"LABEL {label}="]
     cmd += ["--change", f"LABEL {LABEL_SNAPSHOT_OF}={container}"]
     return [*cmd, container, image]
+
+
+# ---------------------------------------------------------------------------
+# What changed since the container was created; `up --keep`
+# ---------------------------------------------------------------------------
+# `up --keep` keeps the container's contents when only its ports or mounts change: the container is
+# committed to the image localhost/<name>:state and created again from it with the new config.
+
+# Settings in the "other" part of the spec that are shown without their values
+_SECRET_KEYS = {"container.password", "container.vnc_password"}
+_BUILD_KEY = "image build"
+
+
+def _digest(cfg: Config, secret: str) -> str:
+    return hashlib.sha256(f"{cfg.name}:{secret}".encode()).hexdigest()[:16]
+
+
+def container_spec(cfg: Config) -> dict[str, Any]:
+    """The settings of a container created from cfg. "keep": what `up --keep` can change in an
+    existing container (ports and mounts); "other": everything else (passwords only as digests)."""
+    return {
+        "v": SPEC_VERSION,
+        "keep": {
+            "bind_address": cfg.bind_name or cfg.bind_address,
+            "ports": [f"{p.host}:{p.container}/{p.protocol}" for p in cfg.all_ports],
+            "mounts": volume_args(cfg),
+        },
+        "other": {
+            "image": cfg.image,
+            _BUILD_KEY: build_hash(cfg),
+            "container.user": f"{cfg.user} ({os.getuid()}:{os.getgid()})",
+            "container.password": _digest(cfg, cfg.password),
+            "container.vnc_password": _digest(cfg, cfg.vnc_password),
+            "container.mac": cfg.mac or "random",
+            "container.shm_size": cfg.shm_size,
+            "container.tz": cfg.tz,
+            "vnc.geometry": cfg.vnc_geometry,
+            "container.memory": cfg.memory or "none",
+            "container.cpus": f"{cfg.cpus:g}" if cfg.cpus else "none",
+            "container.cpuset": cfg.cpuset or "none",
+            "container.gpus": ",".join(cfg.gpus) or "none",
+            "container.rdma": ",".join(cfg.rdma) or "none",
+            "network.mode": cfg.network_mode,
+        },
+    }
+
+
+def container_spec_of(info: ContainerInfo) -> dict[str, Any] | None:
+    """The spec an existing container was created with; None for containers of older versions."""
+    try:
+        spec = json.loads(info.labels.get(LABEL_SPEC) or "null")
+    except json.JSONDecodeError:
+        return None
+    return spec if isinstance(spec, dict) and spec.get("v") == SPEC_VERSION else None
+
+
+@dataclass
+class SpecDiff:
+    known: bool  # False: the container records no spec (created by an older casperbox)
+    keep: list[str]  # changes `up --keep` can apply (ports, mounts), as lines to show
+    other: list[str]  # other changes: the contents cannot be kept
+    new_mounts: list[str]  # container paths mounted now that were not before
+
+    @property
+    def changed(self) -> bool:
+        return not self.known or bool(self.keep or self.other)
+
+    @property
+    def keepable(self) -> bool:
+        return not self.other
+
+    @property
+    def other_names(self) -> list[str]:
+        return [line[2:] for line in self.other]
+
+
+def _split_mount(volume: str) -> tuple[str, str, str]:
+    host, _, rest = volume.partition(":")
+    ctr, _, mode = rest.partition(":")
+    return host, ctr, mode or "rw"
+
+
+def spec_diff(old: dict[str, Any] | None, new: dict[str, Any]) -> SpecDiff:
+    if old is None:
+        return SpecDiff(False, [], [], [])
+    ok, nk = old.get("keep") or {}, new["keep"]
+    keep: list[str] = []
+    if ok.get("bind_address") != nk["bind_address"]:
+        keep.append(f"~ ports.bind_address: {ok.get('bind_address')} -> {nk['bind_address']}")
+
+    def port(p: str) -> str:
+        host, _, rest = p.partition(":")
+        return f"{host} -> {rest}"
+
+    old_ports, new_ports = ok.get("ports") or [], nk["ports"]
+    keep += [f"- port {port(p)}" for p in old_ports if p not in new_ports]
+    keep += [f"+ port {port(p)}" for p in new_ports if p not in old_ports]
+
+    old_mounts = {m[1]: m for m in map(_split_mount, ok.get("mounts") or [])}
+    new_mounts = {m[1]: m for m in map(_split_mount, nk["mounts"])}
+    added = []
+    for ctr, (host, _, mode) in old_mounts.items():
+        if ctr not in new_mounts:
+            keep.append(f"- mount {host} -> {ctr} ({mode}; the files stay on the host)")
+    for ctr, (host, _, mode) in new_mounts.items():
+        if ctr not in old_mounts:
+            keep.append(f"+ mount {host} -> {ctr} ({mode})")
+            added.append(ctr)
+        elif old_mounts[ctr] != new_mounts[ctr]:
+            oh, _, om = old_mounts[ctr]
+            keep.append(f"~ mount {ctr}: {oh} ({om}) -> {host} ({mode})")
+
+    oo, no = old.get("other") or {}, new["other"]
+    other = []
+    for key in dict.fromkeys([*no, *oo]):
+        if oo.get(key) == no.get(key):
+            continue
+        if key == _BUILD_KEY:
+            other.append("~ image contents (build files or settings: packages, tools, apt mirror, toolflow, "
+                         "or a new casperbox version)")
+        elif key in _SECRET_KEYS:
+            other.append(f"~ {key}")
+        else:
+            other.append(f"~ {key}: {oo.get(key, 'unset')} -> {no.get(key, 'unset')}")
+    return SpecDiff(True, keep, other, added)
+
+
+def state_image(name: str) -> str:
+    """The image `up --keep` saves the contents of container `name` in."""
+    return f"localhost/{name.lower()}:state"  # image names are lower case
+
+
+def prev_name(name: str) -> str:
+    """The old container, while `up --keep` creates the new one."""
+    return f"{name}-prev"
+
+
+def manual_restore(name: str) -> str:
+    prev = prev_name(name)
+    return (
+        f"The previous container is kept as {prev}, and its contents as image {state_image(name)}.\n"
+        "To restore it by hand:\n"
+        f"  podman rm -f {name}            # if it exists\n"
+        f"  podman rename {prev} {name}\n"
+        f"  podman start {name}"
+    )
+
+
+def check_no_prev(cfg: Config) -> None:
+    """Refuse to go on while the old container of an interrupted `up --keep` is still there."""
+    if get_container(prev_name(cfg.name)):
+        raise CasperError(
+            f"Container {prev_name(cfg.name)} exists: an earlier `{cfg.tool} up --keep` of {cfg.name} did not "
+            "finish.\n" + manual_restore(cfg.name)
+            + f"\nOr, if {cfg.name} works and you do not need the old one: podman rm -f {prev_name(cfg.name)}"
+        )
+
+
+def container_image(name: str) -> str:
+    return _output(["podman", "container", "inspect", "--format", "{{.ImageName}}", name], check=False).strip()
+
+
+def image_layers(image: str) -> int:
+    out = _output(["podman", "image", "inspect", "--format", "{{len .RootFS.Layers}}", image], check=False)
+    try:
+        return int(out.strip())
+    except ValueError:
+        return 0
+
+
+def container_mac(name: str) -> str:
+    """MAC of eth0 in a running container ("" if it cannot be read)."""
+    mac = _output(["podman", "exec", name, "cat", "/sys/class/net/eth0/address"], check=False).strip()
+    return mac if len(mac) == 17 else ""
+
+
+def path_has_content(name: str, path: str) -> bool:
+    """Whether a running container has files at `path` (which a new mount there would hide)."""
+    script = '[ -n "$(ls -A "$1" 2>/dev/null)" ]'
+    return subprocess.run(["podman", "exec", name, "sh", "-c", script, "sh", path],
+                          capture_output=True, check=False).returncode == 0
+
+
+def remove_state_images(name: str) -> None:
+    """Remove the images `up --keep` saved the contents of container `name` in (when it is removed)."""
+    for image in (state_image(name), f"{state_image(name)}-prev"):
+        if image_exists(image):
+            _output(["podman", "rmi", image], check=False)
+
+
+class KeepFailed(CasperError):
+    """`up --keep` failed; rolled_back tells whether the old container was put back."""
+
+    def __init__(self, msg: str, rolled_back: bool):
+        super().__init__(msg)
+        self.rolled_back = rolled_back
+
+
+def _try(cmd: list[str], errors: list[str]) -> bool:
+    r = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if r.returncode != 0:
+        errors.append(f"`{' '.join(cmd)}`: {r.stderr.strip() or f'exit code {r.returncode}'}")
+    return r.returncode == 0
+
+
+def recreate_keeping(cfg: Config, own: ContainerInfo, mac: str) -> None:
+    """Create the container again with cfg, from its own contents (`up --keep`).
+
+    Stop it, commit it to localhost/<name>:state (an earlier :state is tagged :state-prev meanwhile),
+    rename it to <name>-prev, and create the new container from :state with the MAC `mac` (when
+    container.mac is empty). On success the old container and :state-prev are removed; on failure
+    everything is put back as it was and KeepFailed says what happened.
+    """
+    name, prev, state = cfg.name, prev_name(cfg.name), state_image(cfg.name)
+    state_prev = f"{state}-prev"
+    was_running = own.state == "running"
+    had_state = image_exists(state)
+    done: set[str] = set()
+    what = ""
+    try:
+        if was_running:
+            what = "stopping the container"
+            run(["podman", "stop", "--time", "10", name])
+            done.add("stopped")
+        if had_state:
+            what = f"tagging {state} as {state_prev}"
+            run(["podman", "tag", state, state_prev])
+            done.add("tagged")
+        what = f"saving its contents as image {state}"
+        run(commit_args(name, state))
+        done.add("committed")
+        what = f"renaming it to {prev}"
+        run(["podman", "rename", name, prev])
+        done.add("renamed")
+        what = "creating the new container"
+        run(run_args(cfg, image=state, mac=mac), env=container_env(cfg))
+    except CasperError as e:
+        failed = f"Keeping container {name} failed while {what}: {e}"
+        errors = _roll_back(name, done, had_state)
+        if not errors:
+            now = "running" if was_running else "stopped"
+            raise KeepFailed(
+                f"{failed}\nRolled back: the previous container {name} is back ({now}), with its old ports and "
+                f"mounts.\nYour config changes were NOT applied. Fix the problem above and run `{cfg.tool} up` "
+                f"again,\nor use `{cfg.tool} up --fresh` to recreate it from the image.",
+                rolled_back=True,
+            ) from e
+        if "renamed" in done:
+            how = manual_restore(name)
+        else:
+            how = f"The container {name} itself was not changed; start it with: podman start {name}"
+        raise KeepFailed(f"{failed}\nRolling back also failed: {'; '.join(errors)}\n{how}",
+                         rolled_back=False) from e
+
+    # The new container runs from :state, which holds everything the old one had
+    _output(["podman", "rm", "--force", prev], check=False)
+    if had_state:
+        _output(["podman", "untag", state_prev, state_prev], check=False)
+
+
+def _roll_back(name: str, done: set[str], had_state: bool) -> list[str]:
+    """Undo the steps of recreate_keeping that were done; returns the errors (empty: all undone)."""
+    errors: list[str] = []
+    prev, state = prev_name(name), state_image(name)
+    if "renamed" in done:
+        if get_container(name):  # created, but it failed to start
+            _try(["podman", "rm", "--force", name], errors)
+        if errors or not _try(["podman", "rename", prev, name], errors):
+            return errors  # the old container is not back under its name: stop here
+    if "committed" in done:
+        if had_state:
+            _try(["podman", "tag", f"{state}-prev", state], errors)  # :state points at the old contents again
+        else:
+            _try(["podman", "rmi", state], errors)
+    if "tagged" in done:
+        _try(["podman", "untag", f"{state}-prev", f"{state}-prev"], errors)
+    if "stopped" in done:
+        _try(["podman", "start", name], errors)
+    return errors
