@@ -503,7 +503,7 @@ CI (`.github/workflows/ci.yml`) runs on every push and pull request to `main` an
 
 | Job | What it checks |
 |---|---|
-| Lint | ruff on the Python code, shellcheck on all shell scripts |
+| Lint | ruff (pinned, `uvx ruff@0.17.7 check src tests` locally) on the Python code, shellcheck on all shell scripts |
 | Unit tests | pytest on Python 3.11 – 3.14; both CLIs start |
 | casperbox-base container | for each tested OS: build and start a container, then check SSH password login, VNC, an extra forwarded port, a read-only mount, the MAC address, the host UID/GID, sudo and Firefox |
 | casperbox container | the same for m2021a (with a stub Vivado), plus the conda env, `XILINX_PATH`, mlib_devel, device-tree-xlnx, Scilab and a writable `~/work` |

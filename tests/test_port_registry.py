@@ -9,7 +9,14 @@ import pytest
 from typer.testing import CliRunner
 
 from casperbox import cli, podman, portreg
-from casperbox.config import DEV, DEV_DEFAULT_OS, PortMap, load_config, parse_dev_config, save_ports
+from casperbox.config import (
+    DEV,
+    DEV_DEFAULT_OS,
+    PortMap,
+    load_config,
+    parse_dev_config,
+    save_ports,
+)
 from casperbox.errors import CasperError
 from casperbox.podman import ContainerInfo
 
