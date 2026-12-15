@@ -61,7 +61,7 @@ mode = "pasta"
 # (`up` looks up its current IPv4 address). 0.0.0.0 = every NIC; 127.0.0.1 = local access only.
 bind_address = "0.0.0.0"
 ssh = 0                    # -> container 22; 0 = `up` picks the first free port from 2222
-vnc = 0                    # -> container 5901; 0 = `up` picks the first free port from 5901
+vnc = 0                    # -> container 5901; 0 = `up` picks the first free port from 5950
                            # (a picked port is written back here)
 
 [vnc]

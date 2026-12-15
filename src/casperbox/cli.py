@@ -15,7 +15,7 @@ from typing import Annotated
 
 import typer
 
-from . import __version__, plugins, podman
+from . import __version__, plugins, podman, portreg
 from .config import (
     AUTO_PORT,
     AUTO_PORT_START,
@@ -24,7 +24,9 @@ from .config import (
     DEV_DEFAULT_OS,
     DEV_TESTED_OS,
     RELEASE,
+    SSH_CONTAINER_PORT,
     TOOL_NAMES,
+    VNC_CONTAINER_PORT,
     Config,
     load_config,
     normalize_image,
@@ -319,22 +321,77 @@ def make_app(kind: str) -> typer.Typer:
             info("Aborted, nothing was changed")
             raise typer.Exit(1)
 
+    def reserve_ports(cfg: Config, own: podman.ContainerInfo | None) -> dict[str, int]:
+        """Pick the ports set to 0 and reserve all host ports in the shared registry, under its lock,
+        so that `up` of another user (or another config) cannot pick the same ones, also while this
+        image is being built. Returns the picked ports."""
+        with portreg.lock() as reg:
+            containers = podman.list_containers()
+            portreg.prune_own(cfg, {c.name for c in containers}, reg)
+            portreg.record_existing([c for c in containers if c.name != cfg.name], reg)
+            taken = portreg.taken_by_others(cfg, reg)
+            auto_ports = podman.pick_auto_ports(cfg, own, taken)  # ports.ssh / ports.vnc = 0
+            for key, port in auto_ports.items():
+                setattr(cfg, f"{key}_port", port)
+            podman.check_ports_free(cfg, own, taken)
+            portreg.reserve(cfg, reg)
+        return auto_ports
+
+    def recheck_ports(cfg: Config, own: podman.ContainerInfo | None, auto_ports: dict[str, int]) -> None:
+        """Just before the container is created (after a possibly long build): check the ports again.
+        A picked port that was taken meanwhile (by a program outside casperbox) is picked again."""
+        with portreg.lock() as reg:
+            taken = portreg.taken_by_others(cfg, reg)
+            lost = {key.removeprefix("ports."): why for key, why in podman.port_problems(cfg, own, taken)
+                    if key.removeprefix("ports.") in auto_ports}
+            if not lost:
+                podman.check_ports_free(cfg, own, taken)  # fixed ports: reports them all
+                return
+            old = {key: getattr(cfg, f"{key}_port") for key in lost}
+            for key in lost:
+                setattr(cfg, f"{key}_port", AUTO_PORT)
+            repicked = podman.pick_auto_ports(cfg, own, taken)
+            for key, port in repicked.items():
+                setattr(cfg, f"{key}_port", port)
+            podman.check_ports_free(cfg, own, taken)
+            portreg.reserve(cfg, reg)
+            save_ports(cfg.path, repicked, old)
+        for key, why in lost.items():
+            warn(f"{why}; picked ports.{key} = {repicked[key]} instead (saved in {cfg.path.name})")
+
+    def require_ports(cfg: Config, own: podman.ContainerInfo | None) -> None:
+        """ports.ssh and ports.vnc must be set: `up` does not choose host ports the user did not ask for."""
+        if not cfg.missing_ports:
+            return
+        current = {p.container: p.host for p in own.ports if p.protocol == "tcp"} if own else {}
+        lines = []
+        for key, cport in (("ssh", SSH_CONTAINER_PORT), ("vnc", VNC_CONTAINER_PORT)):
+            if key not in cfg.missing_ports:
+                continue
+            if cport in current:
+                lines.append(f"{key} = {current[cport]:<22} # the port container {cfg.name} uses now")
+            else:
+                lines.append(f"{key} = 0{'':<22}# 0 = up picks the first free port from {AUTO_PORT_START[key]}")
+        raise CasperError(
+            f"{' and '.join(f'ports.{k}' for k in cfg.missing_ports)} must be set in {cfg.path.name}; "
+            "the container is not started. Add to its [ports] section:\n\n[ports]\n" + "\n".join(lines)
+            + "\n\n(a host port, or 0 to let up pick a free one and write it back)"
+        )
+
     def do_up(cfg: Config, yes: bool) -> None:
         own = podman.get_container(cfg.name)
         if own:
             podman.check_owner(cfg, own)
+        require_ports(cfg, own)
         podman.resolve_host_settings(cfg)  # interface name -> IP, RDMA device nodes (casperbox-base)
         if cfg.bind_name:
             info(f"ports.bind_address {cfg.bind_name} = {cfg.bind_address}")
         podman.check_host_display(cfg, own)
-        auto_ports = podman.pick_auto_ports(cfg, own)  # ports.ssh / ports.vnc = 0
-        for key, port in auto_ports.items():
-            setattr(cfg, f"{key}_port", port)
-        podman.check_ports_free(cfg, own)
         podman.check_limits(cfg)
         podman.check_gpus(cfg)
         if own:
             confirm_recreate(cfg, own, yes)  # before a possibly long image build
+        auto_ports = reserve_ports(cfg, own)
         if auto_ports:
             save_ports(cfg.path, auto_ports)
             info("Picked free host port(s) " + ", ".join(f"{k} {p}" for k, p in auto_ports.items())
@@ -353,6 +410,7 @@ def make_app(kind: str) -> typer.Typer:
             info(f"Creating work directory {cfg.work_dir}")
             cfg.work_dir.mkdir(parents=True)
 
+        recheck_ports(cfg, own, auto_ports)
         if own:
             info(f"Recreating container {cfg.name}")
             podman.remove_container(cfg.name)
@@ -543,7 +601,9 @@ def make_app(kind: str) -> typer.Typer:
                 ("work", str(cfg.work_dir)),
             ]
         rows.append(("ports", ", ".join(
-            f"{key} " + (f"auto (first free from {AUTO_PORT_START[key]}, picked by up)" if port == AUTO_PORT else str(port))
+            f"{key} " + ("missing (required by up)" if key in cfg.missing_ports
+                         else f"auto (first free from {AUTO_PORT_START[key]}, picked by up)" if port == AUTO_PORT
+                         else str(port))
             for key, port in (("ssh", cfg.ssh_port), ("vnc", cfg.vnc_port)))))
         rows.append(("limits", " ".join(podman.limit_args(cfg)) or "none"))
         if kind == DEV:

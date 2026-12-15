@@ -34,10 +34,9 @@ CONFIG_NAMES = {RELEASE: DEFAULT_CONFIG_NAME, DEV: DEV_CONFIG_NAME}
 TOOL_NAMES = {RELEASE: "casperbox", DEV: "casperbox-base"}
 
 # Default host ports; dev uses other ports so both can run side by side
-DEFAULT_PORTS = {RELEASE: (2222, 5901), DEV: (2322, 5902)}
 # ports.ssh / ports.vnc = 0: `up` picks the first free host port from here and saves it in the config
 AUTO_PORT = 0
-AUTO_PORT_START = {"ssh": 2222, "vnc": 5901}
+AUTO_PORT_START = {"ssh": 2222, "vnc": 5950}  # VNC above 5900+N of vncserver :N (N = 1, 2, ...)
 
 # Base images casperbox-base has been tested with; others work with a warning
 DEV_TESTED_OS = ("ubuntu:20.04", "ubuntu:22.04", "ubuntu:24.04", "ubuntu:26.04")
@@ -106,6 +105,7 @@ class Config:
     ssh_port: int
     vnc_port: int
     vnc_geometry: str
+    missing_ports: list[str] = field(default_factory=list)  # "ssh" / "vnc" not set in [ports]; `up` refuses
     apt_mirror: str = ""  # [build] apt_mirror; empty = the base image's default sources
     # Resource limits; empty/0 = no limit (podman run gets no limit options)
     memory: str = ""  # e.g. "64g"
@@ -238,11 +238,13 @@ def os_slug(image: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_.-]", "-", f"{name.rsplit('/', 1)[-1]}-{tag}")
 
 
-def save_ports(path: Path, ports: dict[str, int]) -> None:
+def save_ports(path: Path, ports: dict[str, int], old: dict[str, int] | None = None) -> None:
     """Write ports picked for `ssh = 0` / `vnc = 0` back into [ports] of the config file.
 
     Only the value of those lines is replaced; comments and the rest of the file are kept.
+    old: the value each line has now, if not 0 (a port picked earlier that is picked again).
     """
+    old = old or {}
     lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
     section = ""
     todo = dict(ports)
@@ -254,11 +256,11 @@ def save_ports(path: Path, ports: dict[str, int]) -> None:
         if section != "ports":
             continue
         for key in list(todo):
-            m = re.match(rf"^(\s*{key}\s*=\s*)0(?![0-9])(.*)$", line, re.DOTALL)
+            m = re.match(rf"^(\s*{key}\s*=\s*){old.get(key, AUTO_PORT)}(?![0-9])(.*)$", line, re.DOTALL)
             if m:
                 lines[i] = f"{m.group(1)}{todo.pop(key)}{m.group(2)}"
     if todo:
-        raise CasperError(f"Could not find {', '.join(f'ports.{k} = 0' for k in todo)} in {path}")
+        raise CasperError(f"Could not find {', '.join(f'ports.{k} = {old.get(k, AUTO_PORT)}' for k in todo)} in {path}")
     path.write_text("".join(lines), encoding="utf-8")
 
 
@@ -548,9 +550,7 @@ def cpuset_cores(cpuset: str) -> list[int]:
     return cores
 
 
-def _parse_network(
-    top: _Table, default_ports: tuple[int, int], warnings: list[str], dev: bool = False, mac: str = ""
-) -> dict[str, Any]:
+def _parse_network(top: _Table, warnings: list[str], dev: bool = False, mac: str = "") -> dict[str, Any]:
     """[ports], [vnc], [[extra_ports]]; for casperbox-base also [network] and interface names."""
     mode = "pasta"
     if dev:
@@ -573,8 +573,10 @@ def _parse_network(
                 f"Invalid ports.bind_address: {bind_address!r}; expected an IP address or a network interface name"
             ) from e
         bind_name = bind_address  # `up` looks up its IPv4 address
-    ssh_port = _check_port(pt.get("ssh", int, default_ports[0]), "ports.ssh", auto=True)
-    vnc_port = _check_port(pt.get("vnc", int, default_ports[1]), "ports.vnc", auto=True)
+    # ports.ssh / ports.vnc are required by `up` (other commands still load the config without them)
+    missing_ports = [key for key in ("ssh", "vnc") if key not in pt.data]
+    ssh_port = _check_port(pt.get("ssh", int, AUTO_PORT), "ports.ssh", auto=True)
+    vnc_port = _check_port(pt.get("vnc", int, AUTO_PORT), "ports.vnc", auto=True)
     pt.finish()
 
     vn = top.table("vnc")
@@ -613,7 +615,7 @@ def _parse_network(
 
     return {
         "bind_address": bind_address, "ssh_port": ssh_port, "vnc_port": vnc_port,
-        "vnc_geometry": vnc_geometry, "extra_ports": extra_ports,
+        "vnc_geometry": vnc_geometry, "extra_ports": extra_ports, "missing_ports": missing_ports,
         **({"network_mode": mode, "bind_name": bind_name} if dev else {}),
     }
 
@@ -707,7 +709,7 @@ def parse_config(doc: dict[str, Any], cfg_path: Path) -> Config:
     if work_dir.is_dir():  # created by `up` if missing
         _check_readable(work_dir, "paths.work_dir", warnings)
 
-    network = _parse_network(top, DEFAULT_PORTS[RELEASE], warnings)
+    network = _parse_network(top, warnings)
     build = _parse_build(top)
     home = f"/home/{user}"
     mounts = _parse_mounts(top, base, user, {str(vivado_dir), f"{home}/.Xilinx", f"{home}/work", f"{home}/toolflow"}, warnings)
@@ -754,7 +756,7 @@ def parse_dev_config(doc: dict[str, Any], cfg_path: Path) -> Config:
     apt_repos = _parse_apt_repos(top)
     tools = _parse_tools(top)
     container = _parse_container(top, f"casper-base-{os_slug(os_image)}", warnings, dev=True)
-    network = _parse_network(top, DEFAULT_PORTS[DEV], warnings, dev=True, mac=container["mac"])
+    network = _parse_network(top, warnings, dev=True, mac=container["mac"])
     mounts = _parse_mounts(top, base, container["user"], set(), warnings)
     top.finish()
 

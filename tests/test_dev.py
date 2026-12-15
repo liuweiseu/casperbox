@@ -68,7 +68,7 @@ def test_defaults(dev):
     assert cfg.name == "casper-base-ubuntu-26.04"
     assert cfg.image == "casperbox-base:casper-base-ubuntu-26.04"
     assert cfg.base_image == "docker.io/library/ubuntu:26.04"
-    assert (cfg.ssh_port, cfg.vnc_port) == (2322, 5902)
+    assert cfg.missing_ports == ["ssh", "vnc"]
     assert cfg.mounts == [] and cfg.packages == []
     assert cfg.vivado_dir is None and cfg.work_dir is None
     assert cfg.warnings == []

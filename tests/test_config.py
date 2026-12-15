@@ -50,7 +50,8 @@ def test_defaults(env):
     assert cfg.name == "casper-m2021a"
     assert cfg.user == "casper"
     assert cfg.password == cfg.vnc_password == "casper"
-    assert (cfg.ssh_port, cfg.vnc_port) == (2222, 5901)
+    assert cfg.missing_ports == ["ssh", "vnc"]  # no defaults: `up` asks for them
+    assert env(ports__ssh=2222, ports__vnc=0).missing_ports == []
     assert cfg.work_dir == env.tmp / "proj" / "work"  # relative to the config file
     assert cfg.warnings == []
 
@@ -71,9 +72,9 @@ def test_port_type_and_range(env):
 
 def test_duplicate_ports(env):
     with pytest.raises(CasperError, match="Duplicate host port 2222/tcp"):
-        env(extra_ports=[{"host": 2222, "container": 80}])
+        env(ports__ssh=2222, extra_ports=[{"host": 2222, "container": 80}])
     # same number on a different protocol is fine
-    cfg = env(extra_ports=[{"host": 2222, "container": 80, "protocol": "udp"}])
+    cfg = env(ports__ssh=2222, extra_ports=[{"host": 2222, "container": 80, "protocol": "udp"}])
     assert cfg.extra_ports[0].protocol == "udp"
 
 
@@ -142,6 +143,7 @@ def test_run_args(env):
         container__name="lab",
         container__password="s3cret-pw",
         ports__bind_address="::1",
+        ports__ssh=2222,
     )
     args = run_args(cfg)
     assert args[args.index("--network") + 1] == "pasta:-I,eth0,--ns-mac-addr,02:00:00:00:00:01"

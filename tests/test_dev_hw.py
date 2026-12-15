@@ -270,10 +270,10 @@ def test_host_network_ports_come_from_the_label(monkeypatch):
 
 def test_auto_ports_skip_a_stopped_host_network_container(make, monkeypatch):
     other = podman.ContainerInfo("h", "exited", "Exited", {}, [podman.PortMap(2222, 22, "tcp"),
-                                                               podman.PortMap(5901, 5901, "tcp")])
+                                                               podman.PortMap(5950, 5901, "tcp")])
     monkeypatch.setattr(podman, "list_containers", lambda name=None: [other])
     monkeypatch.setattr(podman, "_port_free", lambda addr, port, proto: True)
-    assert podman.pick_auto_ports(make(network={"mode": "host"}, ports={"ssh": 0, "vnc": 0}), None) == {"ssh": 2223, "vnc": 5902}
+    assert podman.pick_auto_ports(make(network={"mode": "host"}, ports={"ssh": 0, "vnc": 0}), None) == {"ssh": 2223, "vnc": 5951}
 
 
 def test_host_display_in_use(make, monkeypatch, tmp_path):

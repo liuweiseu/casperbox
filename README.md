@@ -110,7 +110,7 @@ Relative paths in it are relative to the file's directory.
 | `paths.license_dir` | `~/.Xilinx` | Mounted at `~/.Xilinx` |
 | `paths.work_dir` | `./work` | Mounted at `~/work` (created if missing) |
 | `ports.bind_address` | `0.0.0.0` | |
-| `ports.ssh` / `ports.vnc` | `0` / `0` in the generated file (`2222` / `5901` if missing) | Host ports for container 22 / 5901. `0`: `up` picks the first free port from 2222 / 5901 (skipping ports of other casperbox containers, even stopped ones) and writes it back into the config file |
+| `ports.ssh` / `ports.vnc` | required; `0` / `0` in the generated file | Host ports for container 22 / 5901. Without them `up` does not start the container and shows the lines to add (for an existing container, the ports it uses now). `0`: `up` picks the first free port from 2222 / 5950 (5950 rather than 5901, so that it does not take the port of a `vncserver :1` that is not running at the moment; skipping ports of other casperbox containers, even stopped ones and those of other users) and writes it back into the config file (see [Host ports of several users](#host-ports-of-several-users)) |
 | `vnc.geometry` | `1920x1080` | |
 | `build.apt_mirror` | default servers | Ubuntu apt mirror for the image build, e.g. `http://us.archive.ubuntu.com/ubuntu` |
 | `[[mounts]]` | | Extra mounts: `host`, `container` (`~/` = home), `mode` |
@@ -163,6 +163,29 @@ sudo systemctl daemon-reload      # then users log out and in again
 ```
 
 Without limits (the default) none of this is needed. `status` shows the limits of the running container.
+
+#### Host ports of several users
+
+Rootless podman shows each user only their own containers, and a stopped container (or one whose image
+is still being built) holds no port. So that `up` of two users never picks the same port, `up` records
+the host ports of every container in a directory shared by all users, `/var/tmp/casperbox/ports/`
+(world-writable with the sticky bit, like `/tmp`; created by the first `up`):
+
+- `ports.ssh` / `ports.vnc` = 0 are picked under a lock on this directory and recorded at once, before
+  the image is built; a second `up` meanwhile picks other ports. Fixed ports are recorded too, and `up`
+  refuses a fixed port that another container has reserved (`reserved by user bob, container ...`).
+- Just before the container is created, the ports are checked again: a picked port that a program
+  outside casperbox took during the build is picked again (with a warning, and saved in the config).
+- A reservation stays while its config pins the ports, also after `down`. It is removed by the owner's
+  next `up` once its config file is deleted, or when the config is renamed to another container.
+  Reservations of a user who no longer needs them can be removed by the administrator
+  (`<uid>-<container name>.json`). Containers created before this existed are recorded at their owner's
+  next `up`.
+- If `/var/tmp/casperbox` cannot be created (e.g. a read-only `/var/tmp`), the administrator creates it:
+  `sudo install -d -m 1777 /var/tmp/casperbox /var/tmp/casperbox/ports`.
+  `CASPERBOX_PORT_REGISTRY` points every user at another shared directory.
+
+All users of the host trust each other here: any of them can reserve ports.
 
 ## Commands
 
@@ -292,8 +315,8 @@ sections as `casperbox.toml`, plus:
 - Firefox comes from Mozilla's APT repository (packages.mozilla.org): on Ubuntu 22.04+ the
   distribution's `firefox` package is a snap wrapper, which does not work in containers.
 - The generated config sets `ports.ssh` and `ports.vnc` to 0, so `up` picks free host ports (and writes
-  them back), and it can run next to a `casperbox` container. Without a `[ports]` section the defaults
-  are 2322 (SSH) and 5902 (VNC).
+  them back), and it can run next to a `casperbox` container. `ports.ssh` and `ports.vnc` are required:
+  without them `up` stops with the lines to add.
 - `casperbox-base` was called `casperbox-dev` before 0.5.0, and its config `casperbox-dev.toml` (or
   `casper-dev.toml`). An old config in the current directory is still found (with a warning); after
   `mv casperbox-dev.toml casperbox-base.toml` its existing container still belongs to it. Configs written by

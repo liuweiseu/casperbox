@@ -45,12 +45,12 @@ def host(monkeypatch):
 
 def test_pick_first_free_ports(tmp_path, host):
     cfg = make(tmp_path, {"ssh": 0, "vnc": 0})
-    assert podman.pick_auto_ports(cfg, None) == {"ssh": 2222, "vnc": 5901}
+    assert podman.pick_auto_ports(cfg, None) == {"ssh": 2222, "vnc": 5950}
 
-    host["busy"] = {2222, 5901}
+    host["busy"] = {2222, 5950}
     host["containers"] = [ContainerInfo("stopped", "exited", "Exited", {}, [PortMap(2223, 22, "tcp")])]
     cfg = make(tmp_path, {"ssh": 0, "vnc": 0}, [{"host": 2224, "container": 80}])
-    assert podman.pick_auto_ports(cfg, None) == {"ssh": 2225, "vnc": 5902}
+    assert podman.pick_auto_ports(cfg, None) == {"ssh": 2225, "vnc": 5951}
 
 
 def test_only_zero_ports_are_picked(tmp_path, host):
@@ -104,15 +104,42 @@ def test_up_picks_and_saves_ports(up_env):
     cfg, runs = up_env
     r = CliRunner().invoke(cli.dev_app, ["up"])
     assert r.exit_code == 0, r.output
-    assert "Picked free host port(s) ssh 2223, vnc 5901; saved in casperbox-base.toml" in r.output
-    assert "ssh = 2223   # auto\nvnc = 5901\n" in cfg.read_text()
+    assert "Picked free host port(s) ssh 2223, vnc 5950; saved in casperbox-base.toml" in r.output
+    assert "ssh = 2223   # auto\nvnc = 5950\n" in cfg.read_text()
     assert load_config(cfg, DEV).ssh_port == 2223
     run = runs[-1]
-    assert "0.0.0.0:2223:22/tcp" in run and "0.0.0.0:5901:5901/tcp" in run
-    assert "ssh -p 2223" in r.output and ":5901" in r.output
+    assert "0.0.0.0:2223:22/tcp" in run and "0.0.0.0:5950:5901/tcp" in run
+    assert "ssh -p 2223" in r.output and ":5950" in r.output
 
 
 def test_config_shows_auto_ports(up_env):
     r = CliRunner().invoke(cli.dev_app, ["config"])
     assert r.exit_code == 0, r.output
-    assert "ssh auto (first free from 2222, picked by up), vnc auto (first free from 5901, picked by up)" in r.output
+    assert "ssh auto (first free from 2222, picked by up), vnc auto (first free from 5950, picked by up)" in r.output
+
+
+# ---- ports.ssh / ports.vnc are required by up ----
+
+def test_up_refuses_a_config_without_ports(up_env, monkeypatch):
+    cfg, runs = up_env
+    cfg.write_text(f'os = "{DEV_DEFAULT_OS}"\n[container]\nname = "t1"\n[ports]\nvnc = 5960\n')
+    r = CliRunner().invoke(cli.dev_app, ["up"])
+    assert r.exit_code == 1 and runs == []
+    msg = str(r.exception)
+    assert "ports.ssh must be set in casperbox-base.toml; the container is not started" in msg
+    assert "[ports]\nssh = 0" in msg and "first free port from 2222" in msg and "vnc =" not in msg
+
+    # an existing container (from before ports were required): suggest the ports it uses now
+    cfg.write_text(f'os = "{DEV_DEFAULT_OS}"\n[container]\nname = "t1"\n')
+    own = ContainerInfo("t1", "running", "Up", {podman.LABEL_CONFIG: str(cfg.resolve()), podman.LABEL_KIND: DEV},
+                        [PortMap(2322, 22, "tcp"), PortMap(5902, 5901, "tcp")])
+    monkeypatch.setattr(podman, "get_container", lambda name: own)
+    r = CliRunner().invoke(cli.dev_app, ["up", "--yes"])
+    assert r.exit_code == 1 and runs == []
+    msg = str(r.exception)
+    assert "ports.ssh and ports.vnc must be set" in msg
+    assert "ssh = 2322" in msg and "vnc = 5902" in msg and "the port container t1 uses now" in msg
+
+    r = CliRunner().invoke(cli.dev_app, ["config"])  # other commands still load the config
+    assert r.exit_code == 0, r.output
+    assert "ssh missing (required by up), vnc missing (required by up)" in r.output

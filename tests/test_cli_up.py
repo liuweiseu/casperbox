@@ -13,14 +13,16 @@ from casperbox.errors import CasperError
 @pytest.fixture
 def fake_podman(tmp_path: Path, monkeypatch):
     cfg = tmp_path / "casperbox-base.toml"
-    cfg.write_text(f'os = "{DEV_DEFAULT_OS}"\n[container]\nname = "t1"\n')
+    cfg.write_text(f'os = "{DEV_DEFAULT_OS}"\n[container]\nname = "t1"\n[ports]\nssh = 2322\nvnc = 5902\n')
     calls: list[str] = []
     existing = podman.ContainerInfo(
         "t1", "running", "Up", {podman.LABEL_CONFIG: str(cfg.resolve()), podman.LABEL_KIND: "dev"}, []
     )
     monkeypatch.setattr(podman, "check_dependencies", lambda: None)
     monkeypatch.setattr(podman, "get_container", lambda name: existing if "removed" not in calls else None)
-    monkeypatch.setattr(podman, "check_ports_free", lambda cfg, own: None)
+    monkeypatch.setattr(podman, "list_containers", lambda name=None: [existing] if "removed" not in calls else [])
+    monkeypatch.setattr(podman, "check_ports_free", lambda cfg, own, taken=None: None)
+    monkeypatch.setattr(podman, "port_problems", lambda cfg, own, taken=None: [])
     monkeypatch.setattr(podman, "image_state", lambda cfg: "current")
     monkeypatch.setattr(podman, "check_image_matches", lambda cfg: None)
     monkeypatch.setattr(podman, "remove_container", lambda name: calls.append("removed"))

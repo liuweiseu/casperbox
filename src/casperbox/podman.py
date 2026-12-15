@@ -611,8 +611,14 @@ def check_owner(cfg: Config, info: ContainerInfo) -> None:
     )
 
 
-def check_ports_free(cfg: Config, own: ContainerInfo | None) -> None:
-    """Check all host ports at once; report every port held by another process or container."""
+def port_problems(
+    cfg: Config, own: ContainerInfo | None, taken: dict[tuple[int, str], str] | None = None
+) -> list[tuple[str, str]]:
+    """(config key, reason) for every host port held by another process or container.
+
+    taken: ports reserved in the shared registry by other containers, of any user (see portreg).
+    """
+    taken = taken or {}
     held_by_own = {(p.host, p.protocol) for p in own.ports} if own else set()
     others = {
         (p.host, p.protocol): c.name
@@ -629,28 +635,40 @@ def check_ports_free(cfg: Config, own: ContainerInfo | None) -> None:
         key = (pm.host, pm.protocol)
         where = f"{pm.host}/{pm.protocol} ({key_name})"
         if key in others:
-            problems.append(f"{where}: used by container {others[key]}")
+            problems.append((key_name, f"{where}: used by container {others[key]}"))
+        elif key in taken:
+            problems.append((key_name, f"{where}: reserved by {taken[key]}"))
         elif key not in held_by_own and not _port_free(cfg.bind_address, pm.host, pm.protocol):
-            problems.append(f"{where}: already in use on {cfg.bind_address}")
+            problems.append((key_name, f"{where}: already in use on {cfg.bind_address}"))
+    return problems
+
+
+def check_ports_free(cfg: Config, own: ContainerInfo | None, taken: dict[tuple[int, str], str] | None = None) -> None:
+    """Check all host ports at once; report every port held by another process or container."""
+    problems = port_problems(cfg, own, taken)
     if problems:
         raise CasperError(
-            f"{len(problems)} host port(s) unavailable:\n  " + "\n  ".join(problems)
+            f"{len(problems)} host port(s) unavailable:\n  " + "\n  ".join(why for _, why in problems)
             + f"\nChange them in {cfg.path.name}, or see `{cfg.tool} ps`."
         )
 
 
-def pick_auto_ports(cfg: Config, own: ContainerInfo | None) -> dict[str, int]:
+def pick_auto_ports(
+    cfg: Config, own: ContainerInfo | None, taken: dict[tuple[int, str], str] | None = None
+) -> dict[str, int]:
     """Host ports for ports.ssh / ports.vnc set to 0: the first free one from AUTO_PORT_START.
 
     The existing container of this config keeps its port. Ports of other casperbox containers
     count as used even when those are stopped (they need them again at start); for host-network
-    containers they come from LABEL_HOST_PORTS.
+    containers they come from LABEL_HOST_PORTS. taken: ports reserved in the shared registry by
+    other containers, including other users' (stopped, or whose image is still being built).
     """
     if AUTO_PORT not in (cfg.ssh_port, cfg.vnc_port):
         return {}
     held_by_own = {p.container: p.host for p in own.ports if p.protocol == "tcp"} if own else {}
     used = {p.host for c in list_containers() if own is None or c.name != own.name
             for p in c.ports if p.protocol == "tcp"}
+    used |= {port for port, proto in (taken or {}) if proto == "tcp"}
     if not cfg.host_network:
         used |= {p.host for p in cfg.extra_ports if p.protocol == "tcp"}
     used |= {p for p in (cfg.ssh_port, cfg.vnc_port) if p != AUTO_PORT}
