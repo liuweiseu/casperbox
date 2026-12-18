@@ -73,7 +73,7 @@ if [[ "${tool}" == casperbox ]]; then
     # Stand-in for a Vivado install: only settings64.sh is needed to start the container
     mkdir -p xilinx/Vivado/2021.1 lic
     echo "# stub settings64.sh for the smoke test" > xilinx/Vivado/2021.1/settings64.sh
-    "${tool}" init
+    "${tool}" init --toolflow m2021a
     sed -i -e 's|^dir = "/tools/Xilinx"|dir = "./xilinx"|' \
            -e 's|^license_dir = "~/.Xilinx"|license_dir = "./lic"|' "${config}"
 else

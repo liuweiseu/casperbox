@@ -10,7 +10,8 @@ from casperbox import cli, plugins, podman, versions
 from casperbox.config import parse_config
 from casperbox.errors import CasperError
 
-BUILTIN = "m2021a"
+BUILTINS = ["m2021a", "m2025a"]
+BUILTIN = BUILTINS[-1]  # the newest: default template of `plugin new`
 
 
 @pytest.fixture
@@ -45,17 +46,17 @@ def config_for(tmp_path: Path, version: str):
 # ---------------------------------------------------------------------------
 
 def test_no_plugins_only_builtin():
-    assert versions.list_versions() == versions.builtin_versions() == [BUILTIN]
+    assert versions.list_versions() == versions.builtin_versions() == BUILTINS
     assert versions.load_toolflow(BUILTIN).source == "built-in"
 
 
 def test_user_plugin_is_listed_and_loaded(user_dir):
-    path = make_plugin(user_dir, "m2025a", VIVADO_VERSION="2025.1")
-    assert versions.list_versions() == [BUILTIN, "m2025a"]
-    tf = versions.load_toolflow("m2025a")
+    path = make_plugin(user_dir, "m2099a", VIVADO_VERSION="2025.1")
+    assert versions.list_versions() == [*BUILTINS, "m2099a"]
+    tf = versions.load_toolflow("m2099a")
     assert tf.version_dir == path and not tf.builtin
     assert tf.vivado_version == "2025.1"
-    assert tf.image == "casper-toolflow:m2025a"
+    assert tf.image == "casper-toolflow:m2099a"
     assert tf.dockerfile == versions.assets_dir() / "toolflow" / "Dockerfile"  # shared one
 
 
@@ -66,7 +67,7 @@ def test_plugin_path_env(tmp_path, monkeypatch, user_dir):
     make_plugin(user_dir, "mine")
     monkeypatch.setenv(versions.PLUGIN_PATH_ENV, f"{a}{os.pathsep}{b}{os.pathsep}")
     assert versions.plugin_dirs() == [a, b, user_dir]
-    assert versions.list_versions() == ["lab-a", "lab-b", BUILTIN, "mine"]
+    assert versions.list_versions() == ["lab-a", "lab-b", *BUILTINS, "mine"]
     assert versions.load_toolflow("lab-b").version_dir == b / "lab-b"
 
 
@@ -124,10 +125,10 @@ def test_plugin_with_miniconda_key_gets_a_hint(user_dir):
 
 
 def test_config_with_plugin_version(tmp_path, user_dir):
-    make_plugin(user_dir, "m2025a")
-    cfg = config_for(tmp_path, "m2025a")
-    assert cfg.version == "m2025a" and cfg.image == "casper-toolflow:m2025a"
-    assert "casperbox.toolflow=m2025a" in podman.run_args(cfg)
+    make_plugin(user_dir, "m2099a")
+    cfg = config_for(tmp_path, "m2099a")
+    assert cfg.version == "m2099a" and cfg.image == "casper-toolflow:m2099a"
+    assert "casperbox.toolflow=m2099a" in podman.run_args(cfg)
 
 
 # ---------------------------------------------------------------------------
@@ -135,18 +136,18 @@ def test_config_with_plugin_version(tmp_path, user_dir):
 # ---------------------------------------------------------------------------
 
 def test_create_plugin_from_builtin(user_dir):
-    new = plugins.create_plugin("m2025a")
-    assert new.path == user_dir / "m2025a" and new.template == BUILTIN and new.searched
+    new = plugins.create_plugin("m2099a")
+    assert new.path == user_dir / "m2099a" and new.template == BUILTIN and new.searched
     src = versions.versions_dir() / BUILTIN
     toml = (new.path / "toolflow.toml").read_text()
-    assert 'TOOLFLOW_VERSION = "m2025a"' in toml and "m2021a version definition" not in toml
-    assert "Plugin created from m2021a" in toml
+    assert 'TOOLFLOW_VERSION = "m2099a"' in toml and f"{BUILTIN} version definition" not in toml
+    assert f"Plugin created from {BUILTIN}" in toml
     assert (new.path / "pkgs.list").read_text() == (src / "pkgs.list").read_text()
     assert sorted(p.name for p in (new.path / "patch").iterdir()) == ["50-libudev.sh"]
     readme = (new.path / "README.md").read_text()
-    assert "plugin: m2025a" in readme and "Created from `m2021a`" in readme and "$" not in readme
-    assert not (new.path / "Dockerfile").exists()  # m2021a uses the shared Dockerfile
-    assert versions.load_toolflow("m2025a").params["VIVADO_VERSION"] == "2021.1"
+    assert "plugin: m2099a" in readme and f"Created from `{BUILTIN}`" in readme and "$" not in readme
+    assert not (new.path / "Dockerfile").exists()  # the built-in versions use the shared Dockerfile
+    assert versions.load_toolflow("m2099a").params["VIVADO_VERSION"] == versions.load_toolflow(BUILTIN).vivado_version
 
 
 def test_create_plugin_from_plugin_with_own_dockerfile(user_dir):
@@ -204,7 +205,8 @@ def test_check_ok(user_dir):
     assert rows["vivado"] == "2025.1" and rows["patches"] == "50-libudev.sh"
     assert rows["source"] == versions.load_toolflow("lab").source != "built-in"
     assert rows["pkgs.list"].endswith("package(s)")
-    assert dict(plugins.check_version(BUILTIN))["source"] == "built-in"
+    for version in BUILTINS:  # the shipped versions pass the same checks
+        assert dict(plugins.check_version(version))["source"] == "built-in"
 
 
 def test_check_finds_problems(user_dir):
@@ -286,23 +288,24 @@ def invoke(*args: str):
 
 
 def test_cli_plugin_new_list_check(user_dir):
-    r = invoke("plugin", "new", "m2025a")
+    r = invoke("plugin", "new", "m2099a")
     assert r.exit_code == 0, r.output
-    assert f"Created plugin m2025a in {user_dir / 'm2025a'}" in r.output
-    assert "casperbox init --toolflow m2025a" in r.output
+    assert f"Created plugin m2099a in {user_dir / 'm2099a'}" in r.output
+    assert "casperbox init --toolflow m2099a" in r.output
 
     r = invoke("list")
     assert r.exit_code == 0, r.output
     lines = r.output.splitlines()
     assert lines[0].split() == ["TOOLFLOW", "OS", "VIVADO", "SCILAB", "PYTHON", "SOURCE"]
-    builtin = versions.load_toolflow(BUILTIN)
-    assert lines[1].split()[:2] == [BUILTIN, builtin.os] and lines[1].split()[-1] == "built-in"
-    assert builtin.os == builtin.params["BASE_IMAGE"].rsplit("/", 1)[-1]
-    assert lines[2].split()[0] == "m2025a"
+    for line, version in zip(lines[1:], BUILTINS, strict=False):
+        builtin = versions.load_toolflow(version)
+        assert line.split()[:2] == [version, builtin.os] and line.split()[-1] == "built-in"
+        assert builtin.os == builtin.params["BASE_IMAGE"].rsplit("/", 1)[-1]
+    assert lines[len(BUILTINS) + 1].split()[0] == "m2099a"
 
-    r = invoke("plugin", "check", "m2025a")
+    r = invoke("plugin", "check", "m2099a")
     assert r.exit_code == 0, r.output
-    assert "m2025a: OK" in r.output and "casper-toolflow:m2025a" in r.output
+    assert "m2099a: OK" in r.output and "casper-toolflow:m2099a" in r.output
 
 
 def test_cli_plugin_new_outside_search_path_warns(tmp_path):
@@ -317,13 +320,13 @@ def test_cli_plugin_new_errors(user_dir):
 
 
 def test_cli_init_with_plugin(tmp_path, user_dir, monkeypatch):
-    make_plugin(user_dir, "m2025a")
+    make_plugin(user_dir, "m2099a")
     monkeypatch.chdir(tmp_path)
     r = invoke("init")
-    assert isinstance(r.exception, CasperError) and "m2021a, m2025a" in str(r.exception)
-    r = invoke("init", "--toolflow", "m2025a")
+    assert isinstance(r.exception, CasperError) and "m2021a, m2025a, m2099a" in str(r.exception)
+    r = invoke("init", "--toolflow", "m2099a")
     assert r.exit_code == 0, r.output
-    assert 'version = "m2025a"' in (tmp_path / "casperbox.toml").read_text()
+    assert 'version = "m2099a"' in (tmp_path / "casperbox.toml").read_text()
 
 
 def test_cli_plugin_path(tmp_path, monkeypatch, user_dir):

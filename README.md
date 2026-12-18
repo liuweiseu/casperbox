@@ -14,6 +14,7 @@ of CASPER toolflow components (see [casperbox-base](#casperbox-base)).
 | Version | Base image | Vivado | Python | mlib_devel | device-tree-xlnx | Scilab |
 |---|---|---|---|---|---|---|
 | m2021a | Ubuntu 20.04 | 2021.1 | 3.14 | scilab-m2021a | xlnx_rel_v2021.1 | 2024.1.0 |
+| m2025a | Ubuntu 24.04 | 2025.1 | 3.14 | scilab-m2025a | xlnx_rel_v2025.1 | 2025.1.0 |
 
 ## Host requirements
 
@@ -81,7 +82,8 @@ Upgrade with `uv tool upgrade casperbox`.
 
 ```bash
 mkdir ~/casper-a && cd ~/casper-a
-casperbox init                    # creates casperbox.toml
+casperbox list                    # toolflow versions
+casperbox init -t m2025a          # creates casperbox.toml for toolflow m2025a
 vi casperbox.toml                 # set vivado.dir / paths.license_dir / ports
 casperbox up                      # builds the image on first use, then starts the container
 ```
@@ -94,7 +96,8 @@ Connect:
 
 ## Configuration
 
-`casperbox init` writes a commented `casperbox.toml` (permissions 600, it holds passwords).
+`casperbox init --toolflow VER` writes a commented `casperbox.toml` (permissions 600, it holds passwords);
+`--toolflow` is required while there is more than one toolflow version.
 Relative paths in it are relative to the file's directory.
 
 | Key | Default | Description |
@@ -132,7 +135,7 @@ Each config file is one container. Use another directory or file, and give it it
 `container.name` and ports:
 
 ```bash
-casperbox init lab.toml           # edit container.name; ports 0 = up picks free ones
+casperbox init lab.toml -t m2025a # edit container.name; ports 0 = up picks free ones
 casperbox -c lab.toml up
 casperbox ps                      # all casperbox containers, from any directory
 ```
@@ -229,10 +232,10 @@ A plugin is a toolflow version you define yourself, in the same layout as a buil
 built-in version:
 
 ```bash
-casperbox plugin new m2025a            # copy of the newest built-in version, in ~/.config/casperbox/versions/m2025a
-vi ~/.config/casperbox/versions/m2025a/toolflow.toml   # Vivado version, base image, branches, ...
-casperbox plugin check m2025a          # validate without building
-casperbox init --toolflow m2025a       # then casperbox up as usual
+casperbox plugin new m2025b            # copy of the newest built-in version, in ~/.config/casperbox/versions/m2025b
+vi ~/.config/casperbox/versions/m2025b/toolflow.toml   # Vivado version, base image, branches, ...
+casperbox plugin check m2025b          # validate without building
+casperbox init --toolflow m2025b       # then casperbox up as usual
 ```
 
 - `--from VER` copies another version (built-in or plugin); the generated `README.md` explains the files.

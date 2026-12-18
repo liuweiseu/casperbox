@@ -184,7 +184,7 @@ def make_app(kind: str) -> typer.Typer:
 
         @plugin_app.command("new")
         def plugin_new(
-            name: Annotated[str, typer.Argument(help="Name of the new toolflow version, e.g. m2025a")],
+            name: Annotated[str, typer.Argument(help="Name of the new toolflow version, e.g. m2025b")],
             template: Annotated[str | None, typer.Option(
                 "--from", help="Version to copy (built-in or plugin; default: the newest built-in version)",
                 show_default=False)] = None,

@@ -1,0 +1,33 @@
+# Extra apt packages for Vivado 2025.1, installed after common/packages/software.list.
+# One package per line; text after # is ignored.
+# A trailing "?" marks an optional package: installed only if the OS release has it.
+#
+# Taken from the Ubuntu part (doUbuntu) of Vivado 2025.1 scripts/installLibs.sh. Listed here instead
+# of running the script: it ignores apt errors (every apt-get is piped into tee), so a missing package
+# would not fail the build. Package names are adjusted so the list installs on Ubuntu 20.04 - 24.04.
+
+# ---- AIE tools prerequisite libraries ----
+libc6-dev-i386
+net-tools
+graphviz
+make
+
+# ---- Vitis tools prerequisite libraries ----
+unzip
+zip
+g++
+libtinfo5?                  # not in Ubuntu 24.04+
+xvfb
+git
+libncurses-dev              # the script asks for libncurses5-dev, a transitional name not in 24.04+
+libnss3-dev
+libgdk-pixbuf-2.0-dev?      # Ubuntu 22.04+ name
+libgdk-pixbuf2.0-dev?       # Ubuntu 20.04 name (also pulled in by libgtk-3-dev)
+libgtk-3-dev
+libxss-dev
+libasound2?                 # Ubuntu up to 23.10
+libasound2t64?              # Ubuntu 24.04+ name of libasound2
+fdisk
+libsecret-1-dev
+
+# Not listed: compat-openssl10 (a RHEL package, not in Ubuntu; the script's apt-get fails silently)

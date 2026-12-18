@@ -1,0 +1,32 @@
+# CASPER toolflow m2025a version definition
+#
+# Managed by the maintainers and shipped with the casper tool; users do not edit it.
+# Every key is passed to the Dockerfile as a build arg of the same name.
+
+TOOLFLOW_VERSION = "m2025a"
+
+# Base image (fully qualified name to avoid podman short-name prompts)
+BASE_IMAGE = "docker.io/library/ubuntu:24.04"
+
+# Vivado version: vivado.dir must contain Vivado/<VIVADO_VERSION>/settings64.sh (or <VIVADO_VERSION>/Vivado/ from 2025.1)
+VIVADO_VERSION = "2025.1"
+
+# Python / conda: Miniforge installer (conda-forge only, no Anaconda Terms of Service)
+CONDA_INSTALLER_URL = "https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh"
+PYTHON_VERSION = "3.14"
+CONDA_ENV_NAME = "casper"
+
+# mlib_devel
+MLIB_DEVEL_REPO = "https://github.com/casper-astro/mlib_devel.git"
+MLIB_DEVEL_BRANCH = "scilab-m2025a"
+
+# device-tree-xlnx (used by mlib_devel via XLNX_DT_REPO_PATH)
+DEVICE_TREE_XLNX_REPO = "https://github.com/Xilinx/device-tree-xlnx.git"
+DEVICE_TREE_XLNX_BRANCH = "xlnx_rel_v2025.1"
+
+# git clone depth (0 = full history)
+GIT_CLONE_DEPTH = "1"
+
+# Scilab
+SCILAB_VERSION = "2025.1.0"
+SCILAB_URL = "https://www.scilab.org/download/2025.1.0/scilab-2025.1.0.bin.x86_64-linux-gnu.tar.xz"
